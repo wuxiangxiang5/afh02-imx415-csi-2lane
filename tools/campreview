@@ -1,0 +1,142 @@
+#!/bin/bash
+# 相机实时预览 / 抓拍（Argus ISP）—— 传感器自动识别，自动探测 X 环境，SSH 里也能直接跑
+#
+# 用法:
+#   campreview                     实时预览到 DP 显示器
+#   campreview /tmp/shot%03d.jpg   抓 45 张存文件（不需要显示器）
+#   GAIN="1 4" campreview         自定义增益范围（光线充足时把下限调低）
+#   MODE=1 campreview              指定 sensor-mode（能不能走 Argus 由传感器决定）
+#
+# 为什么需要自动探测：
+#   nv3dsink 要往 X 输出，SSH 会话里 DISPLAY 为空会直接
+#   "state change failed / Failed to start"。而且 DISPLAY 号和 Xauthority
+#   路径会随"用户是否登录桌面"变化：
+#     · 用户已登录 -> :1 + /run/user/1000/gdm/Xauthority
+#     · 停在 GDM 登录界面 -> :0 + /run/user/128/gdm/Xauthority (gdm 的 uid)
+#   探测失败会报 "nvbufsurftransform: Could not get EGL display connection"。
+#
+# 默认 tnr-mode=0 ee-mode=0：本传感器没有 ISP 调优文件 camera_overrides.isp，
+#   默认噪声模型不适用，降噪会抹平细节。拿到调优文件后应改回默认值。
+#
+# 🔴 用 nvvidconv ! jpegenc，不要用 nvjpegenc —— 后者在本平台会报
+#    nvbuf_utils: dmabuf_fd -1 mapped entry NOT found，一帧都出不来。
+set -u
+
+# J30 mode0 uses 15 fps. Optional GAIN is an Argus linear range.
+# Argus gainrange uses linear gain, not the sensor control's dB units.
+# Leave unset by default so Argus uses the reported sensor range.
+GAIN="${GAIN:-}"
+GAIN_ARGS=()
+[ -z "$GAIN" ] || GAIN_ARGS=("gainrange=$GAIN")
+FPS="${FPS:-15}"
+MODE="${MODE:-0}"
+
+# 🔴 几何与「哪些模式能走 Argus」都由 camsensor 探测决定，不写死。
+#    原版把 caps 写死 3864x2192 并无条件拒绝 MODE=1 —— 装 IMX678 时
+#    一帧图都出不来，而 678 的 mode1/mode2 本来都支持 Argus。
+HERE=$(cd "$(dirname "$0")" && pwd)
+if ! SENSOR_ENV=$(python3 "$HERE/camsensor.py" --sh); then
+    echo "✗ 传感器探测失败；请检查相机节点及其全部父节点的 status。" >&2
+    exit 2
+fi
+eval "$SENSOR_ENV" || exit 2
+
+# 取本 MODE 的几何
+eval "MI=\$CAM_MODE${MODE}"
+if [ -z "${MI:-}" ]; then
+    echo "✗ $CAM_SENSOR 没有 mode$MODE（共 $CAM_NMODES 个模式）" >&2; exit 2
+fi
+# 🔴 【不要】用 `set -- $MI` 来拆字段 —— 它会覆盖位置参数，
+#    用户传进来的输出路径 $1 会被冲成 MI 的第一个字段（"0"），
+#    于是抓拍写到名叫 0 的文件里；而且 $# 变成 6 恒 >=1，
+#    实时预览分支永远进不去。用 read 拆，位置参数原封不动。
+read -r _ W H FMT _ <<EOF
+$MI
+EOF
+
+# 本模式能不能走 Argus
+case " $CAM_ARGUS_MODES " in
+    *" $MODE "*) ;;
+    *)
+        echo "⚠️  $CAM_SENSOR 的 mode$MODE 走不了 Argus/ISP（高度 $H 为奇数时，" >&2
+        echo "    Argus 的 NV12 色度二次采样要求偶数，会在 NvBufSurfaceFromFd 阶段失败）。" >&2
+        echo "    请改用 V4L2 直采：" >&2
+        echo "    v4l2-ctl -d /dev/video0 --set-ctrl sensor_mode=$MODE" >&2
+        echo "    v4l2-ctl -d /dev/video0 --set-fmt-video=width=$W,height=$H,pixelformat=$FMT \\" >&2
+        echo "             --stream-mmap --stream-count=10 --stream-to=/tmp/raw.bin" >&2
+        exit 2
+        ;;
+esac
+# Explicit FPS prevents downstream negotiation from choosing an unsupported rate.
+CAPS="video/x-raw(memory:NVMM),width=$W,height=$H,framerate=$FPS/1"
+
+# 🔴 nvvidconv 之后必须显式要 video/x-raw（系统内存）才能喂给 jpegenc；
+#    不写这段 caps 时协商可能停在 NVMM，jpegenc 收不到数据。
+RAWCAPS="video/x-raw,format=I420"
+
+if [ $# -ge 1 ]; then
+    # 抓拍模式：不碰显示，任何环境都能跑
+    exec gst-launch-1.0 -e \
+        nvarguscamerasrc sensor-id=0 sensor-mode="$MODE" "${GAIN_ARGS[@]}" tnr-mode=0 ee-mode=0 \
+        num-buffers="${SHOTS:-45}" ! "$CAPS" ! nvvidconv ! "$RAWCAPS" ! jpegenc quality=95 \
+        ! multifilesink location="$1"
+fi
+
+# ---- 探测 X 环境 -----------------------------------------------------------
+find_x() {
+    for sock in /tmp/.X11-unix/X*; do
+        [ -e "$sock" ] || continue
+        d=":${sock##*/X}"
+        # 依次尝试各个可能的 Xauthority（含 gdm 登录界面用的那个）
+        for xa in /run/user/*/gdm/Xauthority /run/user/*/.Xauthority \
+                  "$HOME/.Xauthority" /var/run/lightdm/root/"$d"; do
+            [ -r "$xa" ] || continue
+            if DISPLAY="$d" XAUTHORITY="$xa" xdpyinfo >/dev/null 2>&1; then
+                echo "$d $xa"
+                return 0
+            fi
+        done
+        # xdpyinfo 可能没装：退而求其次，返回第一个能读到的组合
+        for xa in /run/user/*/gdm/Xauthority "$HOME/.Xauthority"; do
+            [ -r "$xa" ] && { echo "$d $xa"; return 0; }
+        done
+    done
+    return 1
+}
+
+# ---- 选 sink ---------------------------------------------------------------
+# 板子多数时间停在 GDM 登录界面：Xorg 以 root 跑，Xauthority 属 gdm，
+# 普通用户从 SSH 过来【读不到】，nv3dsink 必然失败。
+# nvdrmvideosink 直接出到 DRM，不需要 X，这种场合更可靠 —— 所以把它作为兜底。
+# 用 SINK=x11 / SINK=drm 可以强制。
+SINK="${SINK:-auto}"
+
+if [ "$SINK" = auto ] || [ "$SINK" = x11 ]; then
+    if [ -z "${DISPLAY:-}" ] || [ -z "${XAUTHORITY:-}" ]; then
+        if r=$(find_x); then
+            export DISPLAY="${r% *}"
+            export XAUTHORITY="${r#* }"
+        elif [ "$SINK" = x11 ]; then
+            echo "✗ SINK=x11 但找不到可用的 X 显示。" >&2
+            echo "  板子停在 GDM 登录界面时需 root 才能读 gdm 的 Xauthority：" >&2
+            echo "    sudo -E DISPLAY=:0 XAUTHORITY=/run/user/128/gdm/Xauthority campreview" >&2
+            echo "  或直接用不依赖 X 的通路： SINK=drm campreview" >&2
+            exit 1
+        else
+            SINK=drm
+        fi
+    fi
+    [ "$SINK" = auto ] && SINK=x11
+fi
+
+if [ "$SINK" = drm ]; then
+    echo "传感器=$CAM_SENSOR  输出=nvdrmvideosink(直出 DRM，不经 X)  模式=$MODE(${W}x${H})  增益=$GAIN"
+    exec gst-launch-1.0 \
+        nvarguscamerasrc sensor-id=0 sensor-mode="$MODE" "${GAIN_ARGS[@]}" tnr-mode=0 ee-mode=0 \
+        ! "$CAPS" ! nvvidconv ! nvdrmvideosink "conn_id=${CONN_ID:-0}"
+fi
+
+echo "传感器=$CAM_SENSOR  输出=nv3dsink  DISPLAY=$DISPLAY  模式=$MODE(${W}x${H})  增益=$GAIN"
+exec gst-launch-1.0 \
+    nvarguscamerasrc sensor-id=0 sensor-mode="$MODE" "${GAIN_ARGS[@]}" tnr-mode=0 ee-mode=0 \
+    ! "$CAPS" ! nvvidconv ! nv3dsink

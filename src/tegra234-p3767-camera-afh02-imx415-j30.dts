@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * tegra234-p3767-camera-afh02-imx415-j30.dts
+ *
+ * MLK-AFH02 J30: one IMX415 on 2-lane CSI-C, serial_c, port-index 2.
+ * J30 control bus: U92 PCA9548 at 0x70, channel 0.
+ * Target: Jetson Orin Nano 8GB (P3767-0003), Jetson Linux R36.4.3.
+ * The AFH02 base DTB and pinmux must match the camera connector.
+ */
+
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/tegra234-clock.h>
+#include <dt-bindings/gpio/tegra234-gpio.h>
+#include <dt-bindings/gpio/gpio.h>
+
+/ {
+	overlay-name = "Camera IMX415 2-lane (AFH02 J30 U92 channel 0)";
+	/*
+	 * jetson-header-name 只能从 jetson-io 内置的 5 个名字里选，不能自己起名：
+	 * 查不到就【静默跳过】这个 dtbo，dtc 照样编译通过。
+	 * 名字只是菜单归类标签，与实际连接器脚数无关，照官方相机 dtbo 写。
+	 */
+	jetson-header-name = "Jetson 24pin CSI Connector";
+	compatible = "nvidia,p3768-0000+p3767-0003",
+		     "nvidia,p3768-0000+p3767-0003-super",
+		     "nvidia,p3768-0000+p3767-0005",
+		     "nvidia,p3768-0000+p3767-0005-super",
+		     "nvidia,p3768-0000+p3767-0000",
+		     "nvidia,p3768-0000+p3767-0000-super";
+
+	fragment@0 {
+		target-path = "/";
+
+		__overlay__ {
+			afh02-camera-topology = "j30-u92-ch0";
+
+			/* ==========================================================
+			 * VI capture channel（根节点下，不在 bus@0 里）
+			 * ========================================================== */
+			tegra-capture-vi {
+				num-channels = <1>;
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					port@0 {
+						reg = <0>;
+						imx415_vi_in0: endpoint {
+							port-index = <2>;	/* CSI-C */
+							bus-width = <2>;
+							remote-endpoint = <&imx415_csi_out0>;
+						};
+					};
+				};
+			};
+
+			/* Argus 模组表。num_csi_lanes / max_lane_speed / max_pixel_rate
+			 * 沿用官方 devkit 的平台上限值，不要自己发明。 */
+			tegra-camera-platform {
+				compatible = "nvidia, tegra-camera-platform";
+				num_csi_lanes = <2>;
+				max_lane_speed = <1500000>;
+				min_bits_per_pixel = <10>;
+				vi_peak_byte_per_pixel = <2>;
+				vi_bw_margin_pct = <25>;
+				max_pixel_rate = <7500000>;
+				isp_peak_byte_per_pixel = <5>;
+				isp_bw_margin_pct = <25>;
+
+				modules {
+					module0 {
+						badge = "afh02_j30_imx415";
+						position = "front";
+						orientation = "1";
+						drivernode0 {
+							pcl_id = "v4l2_sensor";
+								sysfs-device-tree = "/sys/firmware/devicetree/base/bus@0/i2c@3180000/i2c-mux@70/i2c@0/imx415_a@1a";
+						};
+					};
+				};
+			};
+
+			bus@0 {
+
+				/* ==================================================
+				 * NVCSI channel 0（CSI-C，2-lane）
+				 * ================================================== */
+				host1x@13e00000 {
+					nvcsi@15a00000 {
+						num-channels = <1>;
+						#address-cells = <1>;
+						#size-cells = <0>;
+
+						channel@0 {
+							reg = <0>;
+
+							ports {
+								#address-cells = <1>;
+								#size-cells = <0>;
+								port@0 {
+									reg = <0>;
+									imx415_csi_in0: endpoint@0 {
+										port-index = <2>;	/* CSI-C */
+										bus-width = <2>;
+										remote-endpoint = <&imx415_out0>;
+									};
+								};
+								port@1 {
+									reg = <1>;
+									imx415_csi_out0: endpoint@1 {
+										remote-endpoint = <&imx415_vi_in0>;
+									};
+								};
+							};
+						};
+					};
+				};
+
+				/* ==================================================
+					 * Disable legacy GPIO mux; use the real U92 I2C switch.
+				 * ================================================== */
+				cam_i2cmux {
+					status = "disabled";
+				};
+
+				/* Restored U92 hardware; disable inherited direct sensor. */
+				i2c@3180000 {
+					status = "okay";
+					#address-cells = <1>;
+					#size-cells = <0>;
+					i2c-mux@74 { status = "disabled"; };
+                    /* A previously merged camera DTB may retain this node. */
+                    imx415_a@1a { status = "disabled"; };
+                    i2c-mux@70 {
+                        compatible = "nxp,pca9548";
+                        reg = <0x70>;
+                        status = "okay";
+                        #address-cells = <1>;
+                        #size-cells = <0>;
+                        i2c-mux,deselect-on-exit;
+                        /* Do not guess U92 reset GPIO. Verify RESET_B on hardware. */
+                        i2c@0 {
+                            reg = <0>;
+                            /* NVIDIA sensor_common uses this channel marker to resolve the upstream controller. */
+                            i2c-mux,deselect-on-exit;
+                            #address-cells = <1>;
+                            #size-cells = <0>;
+						imx415_cam0: imx415_a@1a {
+							status = "okay";
+							compatible = "nvidia,imx415";
+							/* J30 on U92 channel 0. Discover adapter number from sysfs. */
+							reg = <0x1a>;
+							devnode = "video0";
+
+							/* --- 时钟：模组无晶振，INCK 必须由此提供 --- */
+							clocks = <&bpmp TEGRA234_CLK_EXTPERIPH3>,
+								 <&bpmp TEGRA234_CLK_PLLP_OUT0>;
+							clock-names = "extperiph3", "pllp_grtba";
+							mclk = "extperiph3";
+							clock-frequency = <37125000>;
+
+							/* J30 pin 4 / JT_CSI2_RST_1V8 -> P3767 pin 126 / GPIO03 (PCC.00, AON CC.0). */
+							reset-gpios = <&gpio_aon TEGRA234_AON_GPIO(CC, 0) GPIO_ACTIVE_LOW>;
+
+							/* IMX415 1/2.8", 1.45um: 3864*1.45=5.60mm, 2192*1.45=3.18mm */
+							physical_w = "5.60";
+							physical_h = "3.18";
+							sensor_model = "imx415";
+							use_sensor_mode_id = "true";
+
+							/* 告诉 Argus 增益控件的单位是【分贝】(gain_factor=10 => 0.1dB)
+							 * 而不是线性倍数。不声明时 Argus 会把线性倍数当分贝写下去，
+							 * 实得 10^(want/20)，AE 控制环斜率整个错掉。
+							 * ⚠️ 必须放在节点级，放进 modeN 无效。内核侧不消费，只影响 Argus。 */
+							use_decibel_gain = "true";
+
+							mode0 { /* 3864x2192 RAW10 2-lane 891Mbps 15fps */
+								mclk_khz = "37125";
+								num_lanes = "2";
+								tegra_sinterface = "serial_c";
+								phy_mode = "DPHY";
+								discontinuous_clk = "no";
+								dpcm_enable = "false";
+								cil_settletime = "0";
+								/* J30 的 CSI2 D0/D1 P/N 在 AFH02 原理图上按同名直连，lane_polarity 设 0。 */
+									lane_polarity = "0";
+
+								active_w = "3864";
+								active_h = "2192";
+								mode_type = "bayer";
+								pixel_phase = "gbrg";
+								csi_pixel_bit_depth = "10";
+								readout_orientation = "0";
+								/* 891 Mb/s × 2 lanes / 10 bits = 178.2 Mpixel/s.
+								 * DT line length is HMAX × 178.2 / 74.25 = 5280 at 15 fps. */
+										line_length = "5280";	/* 2-lane HMAX 2200 scaled at 178.2MHz */
+								inherent_gain = "1";
+								mclk_multiplier = "2";	/* 74.25 / 37.125 */
+								pix_clk_hz = "178200000";
+
+								/* Keep the two-lane link pixel rate for the NVCSI clock calculation. */
+								serdes_pix_clk_hz = "178200000";
+
+								/* 0x3090/91: 0..0xF0，0.3dB/step => 0..72dB
+								 * gain_factor=10 => 控制量单位 0.1 dB */
+								gain_factor = "10";
+								min_gain_val = "0";
+								max_gain_val = "720";
+								step_gain_val = "3";
+								/* 30dB。实测中位灰度 262/1023 ≈ 26%，落在摄影中灰(18~25%)区间且零高光溢出。
+									 * ⚠️ 光线充足的场景应调低；这是室内偏暗环境下的值。
+									 * 另注：本值要生效依赖 nv_imx415.c 里 start_streaming 的补写，
+									 * 见该文件 IMX415DBG apply-ctrls-on-stream。 */
+									default_gain = "300";
+
+								min_hdr_ratio = "1";
+								max_hdr_ratio = "1";
+
+								/* 1H = 2200/74.25MHz = 29.6296 us */
+								framerate_factor = "1000000";
+								min_framerate = "15000000";
+								max_framerate = "15000000";
+								step_framerate = "1";
+								default_framerate = "15000000";
+
+								exposure_factor = "1000000";
+								min_exp_time = "118";
+								max_exp_time = "66429";
+								step_exp_time = "1";
+								default_exp_time = "16000";
+
+								/* 🔴 出图关键参数之二。IMX415 每帧发 1 行嵌入式元数据。
+									 * 填 0 -> VI 报 EMBED_INFRINGE(bit14) 丢弃整帧；
+									 * 填 2 -> VI 少收一行、等不到帧尾，报 COLLISION(bit18)；
+									 * 填 1 -> 正确，零错误出图。 */
+									embedded_metadata_height = "1";
+							};
+
+							/* mode1: 1944x1097 RAW12 2x2 binning @594Mbps 30fps (unverified on AFH02)
+							 * 合并读出，SNR 高于 mode0，写盘带宽约 128MB/s。
+							 * ⚠️ 输出 1097 行是【奇数】，Argus 在 NvBufSurfaceFromFd 阶段会失败
+							 *    （NV12 色度二次采样要求偶数高度）⇒ 本模式只能走 V4L2。
+							 * ⚠️ 594Mbps 档，pix_clk/serdes = 198000000（594e6 x 4lane / 12bit），
+							 *    与 AFH02 mode0 的 178.2 MHz 不同。
+							 * ⚠️ 切模式靠 sensor_mode 控件，不是靠分辨率。
+							 */
+							mode1 {
+								mclk_khz = "37125";
+								num_lanes = "2";
+								tegra_sinterface = "serial_c";
+								phy_mode = "DPHY";
+								discontinuous_clk = "no";
+								dpcm_enable = "false";
+								cil_settletime = "0";
+								lane_polarity = "0";
+
+								active_w = "1944";
+								active_h = "1097";
+								mode_type = "bayer";
+								pixel_phase = "gbrg";
+								csi_pixel_bit_depth = "12";
+								readout_orientation = "0";
+
+									line_length = "1043";
+								inherent_gain = "1";
+								mclk_multiplier = "2";
+								pix_clk_hz = "99000000";
+								serdes_pix_clk_hz = "99000000";
+
+								gain_factor = "10";
+								min_gain_val = "0";
+								max_gain_val = "720";
+								step_gain_val = "3";
+								default_gain = "300";
+
+								min_hdr_ratio = "1";
+								max_hdr_ratio = "1";
+
+								framerate_factor = "1000000";
+								min_framerate = "1500000";
+								max_framerate = "30000000";
+								step_framerate = "1";
+								default_framerate = "30000000";
+
+								exposure_factor = "1000000";
+								min_exp_time = "11";
+								max_exp_time = "33249";
+								step_exp_time = "1";
+								default_exp_time = "16000";
+
+								embedded_metadata_height = "1";
+							};
+
+							ports {
+								#address-cells = <1>;
+								#size-cells = <0>;
+									port@0 {
+										reg = <0>;
+									imx415_out0: endpoint {
+										port-index = <2>;
+										bus-width = <2>;
+										remote-endpoint = <&imx415_csi_in0>;
+									};
+								};
+							};
+						};
+                        };
+                    };
+				};
+			};
+		};
+	};
+};
